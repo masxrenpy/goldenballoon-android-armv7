@@ -34,6 +34,11 @@ jobs:
           # DOWNLOAD_EXTRACT_TIMESTAMP existe desde CMake 3.24; con 3.22 rompe el hash.
           sed -i -z 's/\n        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)/)/' cmake/gb_legacy_delta.cmake
           ! grep -q DOWNLOAD_EXTRACT_TIMESTAMP cmake/gb_legacy_delta.cmake
+          # xdelta3-fgk.h llama a funciones del codificador que no existen con XD3_ENCODER=0.
+          # Esa ruta nunca se usa (el juego solo decodifica) y el compilador la descarta;
+          # el clang del NDK 28 lo trata como error, así que se baja a "permitido".
+          sed -i 's/^target_compile_options(GoldenBalloonXDelta.*$//; s/^target_compile_definitions(GoldenBalloonXDelta PRIVATE LZMA_API_STATIC)$/&\ntarget_compile_options(GoldenBalloonXDelta PRIVATE -Wno-implicit-function-declaration)/' cmake/gb_legacy_delta.cmake
+          grep -q 'Wno-implicit-function-declaration' cmake/gb_legacy_delta.cmake
           git diff --stat
 
       - name: Aplicar parche de rendimiento ARMv7
