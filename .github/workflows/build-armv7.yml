@@ -1,0 +1,70 @@
+name: Compilar Golden Balloon 32 bits (ARMv7)
+
+# Se ejecuta a mano: pestaña Actions > este workflow > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      optimizar:
+        description: "Aplicar parche de rendimiento (NEON + -O3). Desmarca para compilar la versión original de referencia."
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v4
+
+      - name: Instalar Python 3.12 (lo exige el script de compilación)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Aplicar parche de rendimiento ARMv7
+        if: ${{ inputs.optimizar }}
+        run: |
+          set -euo pipefail
+          # 1) El build de 32 bits usaba solo VFP escalar (sin NEON). El Redmi 9A
+          #    (Cortex-A53) sí tiene NEON. Se activa NEON y -O3 para el código del juego y SDL.
+          sed -i 's/-mfpu=vfpv3-d16/-mfpu=neon -O3/' cmake/android.cmake
+          sed -i 's/set(SDL_ARMNEON OFF/set(SDL_ARMNEON ON/' cmake/android.cmake
+          # 2) El script desactivaba ANDROID_ARM_NEON del NDK; ahora se activa.
+          sed -i "s/'-UANDROID_ARM_NEON'/'-DANDROID_ARM_NEON=ON'/" tools/android/package_sdk.py
+          echo "=== Cambios aplicados ==="
+          git diff | grep '^[+-]' | grep -v '^+++\|^---'
+          # Si algún cambio no se aplicó, detener el flujo en vez de compilar algo distinto.
+          grep -q -- '-mfpu=neon -O3' cmake/android.cmake
+          grep -q 'SDL_ARMNEON ON' cmake/android.cmake
+          grep -q 'ANDROID_ARM_NEON=ON' tools/android/package_sdk.py
+
+      - name: Compilar APK armeabi-v7a
+        run: |
+          set -o pipefail
+          python3 tools/android/build.py --sdk-only --install-sdk \
+            --abis armeabi-v7a --jobs 4 2>&1 | tee build.log
+
+      - name: Comprobar que se usó NEON
+        if: ${{ inputs.optimizar }}
+        run: |
+          echo "Comandos de compilación con -mfpu=neon:"
+          grep -c -- '-mfpu=neon' out/native-armeabi-v7a/compile_commands.json || true
+          echo "Comandos que aún usan vfpv3-d16 (debería ser 0):"
+          grep -c -- 'vfpv3-d16' out/native-armeabi-v7a/compile_commands.json || true
+
+      - name: Guardar APK y registro
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoldenBalloon-armv7-${{ inputs.optimizar && 'optimizado' || 'original' }}
+          path: |
+            out/*.apk
+            build.log
+          if-no-files-found: warn
