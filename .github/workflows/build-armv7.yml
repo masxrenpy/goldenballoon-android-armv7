@@ -12,6 +12,10 @@ on:
         description: "Aplicar arreglo de punteros de 32 bits (causa del 1 FPS según los registros)."
         type: boolean
         default: true
+      diagnostico:
+        description: "Añadir mediciones de tiempo y volcado de listas vacías al registro (temporal; requiere el arreglo de punteros)."
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -150,6 +154,112 @@ jobs:
           open(p, 'w', encoding='utf-8').write(s)
           print('parche aplicado a', p)
           PYEOF
+          git diff --stat
+
+      - name: Añadir mediciones de diagnóstico (temporal)
+        if: ${{ inputs.arreglar_punteros && inputs.diagnostico }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYDIAG'
+          import sys
+
+          def patch(path, pairs):
+              s = open(path, encoding='utf-8').read()
+              for old, new in pairs:
+                  n = s.count(old)
+                  if n != 1:
+                      sys.exit('DIAGNOSTICO FALLO en %s: %d coincidencias: %r' % (path, n, old[:70]))
+                  s = s.replace(old, new)
+              open(path, 'w', encoding='utf-8').write(s)
+              print('diagnostico aplicado a', path)
+
+          CLK = r'''#include <time.h>
+          static double gb32_clk_ms(clockid_t id) {
+              struct timespec t;
+              clock_gettime(id, &t);
+              return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1.0e6;
+          }
+
+          '''
+
+          # --- bucle principal: tiempo real vs CPU del hilo vs CPU del proceso ---
+          patch('game/src/thread3_main.c', [
+              ('void thread3_main(UNUSED void *unused) {\n',
+               CLK + 'void thread3_main(UNUSED void *unused) {\n'),
+              ('        main_game_loop();\n#ifdef NATIVE_PORT\n        if (platform_exit_requested()) {',
+               '''        double pw0 = gb32_clk_ms(CLOCK_MONOTONIC);
+                  double pc0 = gb32_clk_ms(CLOCK_THREAD_CPUTIME_ID);
+                  double pp0 = gb32_clk_ms(CLOCK_PROCESS_CPUTIME_ID);
+                  main_game_loop();
+                  {
+                      static double aw, ac, ap;
+                      static int n;
+                      aw += gb32_clk_ms(CLOCK_MONOTONIC) - pw0;
+                      ac += gb32_clk_ms(CLOCK_THREAD_CPUTIME_ID) - pc0;
+                      ap += gb32_clk_ms(CLOCK_PROCESS_CPUTIME_ID) - pp0;
+                      if (++n >= 5) {
+                          fprintf(stderr, "[PERF32] main_game_loop x%d por vuelta: real=%.1fms cpu_hilo=%.1fms cpu_proceso=%.1fms\\n",
+                                  n, aw / n, ac / n, ap / n);
+                          fflush(stderr);
+                          aw = ac = ap = 0.0;
+                          n = 0;
+                      }
+                  }
+          #ifdef NATIVE_PORT
+                  if (platform_exit_requested()) {'''),
+          ])
+
+          # --- recorrido de display lists: tiempo del hilo grafico + contenido de las listas vacias ---
+          patch('platform/fast3d/gfx_pc_dkr.c', [
+              ('static void dkr_run_dl(Gfx *cmd, int depth, int limit) {\n',
+               CLK + 'static void dkr_run_dl(Gfx *cmd, int depth, int limit) {\n'),
+              ('            if (++zero_run > 4096) {\n                dkr_dl_fault("unterminated display list", cmd, depth);\n',
+               '''            if (++zero_run > 4096) {
+                          static int diag_n;
+                          if (diag_n < 24) {
+                              diag_n++;
+                              const Gfx *rs = cmd - 4096;
+                              long off = (long)(rs - start);
+                              fprintf(stderr, "[DL-DIAG] inicio=%p ceros_desde=+%ld comandos depth=%d\\n",
+                                      (const void *)start, off, depth);
+                              for (long k = 0; k < 4 && k < off; k++) {
+                                  fprintf(stderr, "[DL-DIAG]   inicio[%ld]=%08x/%08x\\n", k,
+                                          start[k].words.w0, start[k].words.w1);
+                              }
+                              for (long k = (off > 4 ? off - 4 : 0); k < off; k++) {
+                                  fprintf(stderr, "[DL-DIAG]   antes_de_ceros[%ld]=%08x/%08x\\n", k,
+                                          start[k].words.w0, start[k].words.w1);
+                              }
+                              fflush(stderr);
+                          }
+                          dkr_dl_fault("unterminated display list", cmd, depth);
+          '''),
+              ('    dkr_run_dl(dl, 0, 0);\n    gfx_flush();\n',
+               '''    {
+                  double gw0 = gb32_clk_ms(CLOCK_MONOTONIC);
+                  double gc0 = gb32_clk_ms(CLOCK_THREAD_CPUTIME_ID);
+                  dkr_run_dl(dl, 0, 0);
+                  double gw1 = gb32_clk_ms(CLOCK_MONOTONIC);
+                  double gc1 = gb32_clk_ms(CLOCK_THREAD_CPUTIME_ID);
+                  gfx_flush();
+                  {
+                      static double aw, ac, af;
+                      static int n;
+                      aw += gw1 - gw0;
+                      ac += gc1 - gc0;
+                      af += gb32_clk_ms(CLOCK_MONOTONIC) - gw1;
+                      if (++n >= 5) {
+                          fprintf(stderr, "[PERF32] gfx_run x%d por vuelta: recorrido_real=%.1fms recorrido_cpu=%.1fms gfx_flush=%.1fms\\n",
+                                  n, aw / n, ac / n, af / n);
+                          fflush(stderr);
+                          aw = ac = af = 0.0;
+                          n = 0;
+                      }
+                  }
+              }
+          '''),
+          ])
+          PYDIAG
           git diff --stat
 
       - name: Aplicar parche de rendimiento ARMv7
