@@ -8,6 +8,10 @@ on:
         description: "Aplicar parche de rendimiento (NEON + -O3). Desmarca para compilar la versión original de referencia."
         type: boolean
         default: true
+      arreglar_punteros:
+        description: "Aplicar arreglo de punteros de 32 bits (causa del 1 FPS según los registros)."
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -62,6 +66,91 @@ jobs:
           EOF
           fi
           python3 -c "import xml.dom.minidom,sys;xml.dom.minidom.parse('$F');print('ic_launcher.xml válido')"
+
+      - name: Arreglar resolución de punteros de 32 bits
+        if: ${{ inputs.arreglar_punteros }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import sys
+          p = 'platform/fast3d/gfx_pc_dkr.c'
+          s = open(p, encoding='utf-8').read()
+
+          def sub(old, new):
+              global s
+              n = s.count(old)
+              if n != 1:
+                  sys.exit('PARCHE FALLO: texto encontrado %d veces: %r' % (n, old[:70]))
+              s = s.replace(old, new)
+
+          # 1) Ayudante: comprobar si una direccion esta mapeada (solo Android 32 bits).
+          helper = r'''#if UINTPTR_MAX == UINT32_MAX && defined(__ANDROID__)
+          #include <sys/mman.h>
+          /* ARMv7 Android: globals/heap can sit anywhere in the 4 GiB space, so a DL token
+           * cannot be classified by value alone. Ask the kernel whether the page is mapped. */
+          static inline bool dkr_host_addr_mapped(uintptr_t p) {
+              static uintptr_t last_page = 1;              /* odd: never a real page */
+              const uintptr_t page = p & ~(uintptr_t)4095u;
+              unsigned char vec;
+              if (page == last_page) return true;
+              if (page == 0) return false;
+              if (mincore((void *)page, 4096, &vec) != 0) return false;
+              last_page = page;
+              return true;
+          }
+          #else
+          static inline bool dkr_host_addr_mapped(uintptr_t p) { (void)p; return false; }
+          #endif
+
+          '''
+          sub('static inline void *dkr_resolve(uint32_t addr) {\n',
+              helper + 'static inline void *dkr_resolve(uint32_t addr) {\n')
+
+          # 2) Resolver tokens de 32 bits que el codigo ILP32 clasificaba mal.
+          sub('''    if (addr >= 0x80000000u) {
+                  return flip
+                      ? dkr_retain_resolved_pointer((void *)(uintptr_t)flip) : NULL;
+              }
+          ''', '''    if (addr >= 0x80000000u) {
+                  /* Android: a raw pointer above 2 GiB looks like a flipped one. If only
+                   * the raw value is mapped, it is the raw value. */
+                  if (flip && !dkr_host_addr_mapped((uintptr_t)flip) &&
+                      dkr_host_addr_mapped((uintptr_t)addr)) {
+                      return dkr_retain_resolved_pointer((void *)(uintptr_t)addr);
+                  }
+                  return flip
+                      ? dkr_retain_resolved_pointer((void *)(uintptr_t)flip) : NULL;
+              }
+              /* Android: raw host pointer (u32)p in 0x10000000..0x7FFFFFFF that is not in
+               * the registry. Above the N64 segment-token range, so it is not a segment. */
+              if (addr >= 0x10000000u && dkr_host_addr_mapped((uintptr_t)addr)) {
+                  return dkr_retain_resolved_pointer((void *)(uintptr_t)addr);
+              }
+          ''')
+
+          # 3) Corte rapido: una lista que solo contiene ceros no puede terminar nunca.
+          sub('    Gfx *start = cmd;\n    long safety = 0;\n',
+              '    Gfx *start = cmd;\n    long safety = 0;\n    long zero_run = 0;\n')
+          sub('''        uint8_t op = (uint8_t)C0(cmd, 24, 8);
+                  if (census) {
+                      s_dl_census_commands++;''', '''        /* Thousands of consecutive all-zero commands are not a display list:
+                   * stop now instead of walking 4,000,000 of them (~1 s per fault). */
+                  if (cmd->words.w0 == 0 && cmd->words.w1 == 0) {
+                      if (++zero_run > 4096) {
+                          dkr_dl_fault("unterminated display list", cmd, depth);
+                          return;
+                      }
+                  } else {
+                      zero_run = 0;
+                  }
+                  uint8_t op = (uint8_t)C0(cmd, 24, 8);
+                  if (census) {
+                      s_dl_census_commands++;''')
+
+          open(p, 'w', encoding='utf-8').write(s)
+          print('parche aplicado a', p)
+          PYEOF
+          git diff --stat
 
       - name: Aplicar parche de rendimiento ARMv7
         if: ${{ inputs.optimizar }}
