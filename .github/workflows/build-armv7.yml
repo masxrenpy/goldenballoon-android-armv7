@@ -262,6 +262,165 @@ jobs:
           PYDIAG
           git diff --stat
 
+      - name: Añadir perfilador de CPU (temporal)
+        if: ${{ inputs.arreglar_punteros && inputs.diagnostico }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYPROF'
+          import sys
+
+          CODE = r'''#include <pthread.h>
+          #include <signal.h>
+          #include <dlfcn.h>
+          #include <ucontext.h>
+          #include <string.h>
+
+          /* Perfilador de muestreo del hilo principal (temporal). Un hilo auxiliar envia
+           * una senal al hilo del juego cada 4 ms; el manejador anota PC y LR. */
+          #define GB32_PROF_MAX 2048
+          static volatile uintptr_t gb32_prof_pc[GB32_PROF_MAX];
+          static volatile uintptr_t gb32_prof_lr[GB32_PROF_MAX];
+          static volatile int gb32_prof_n;
+          static pthread_t gb32_prof_target;
+
+          typedef struct { const char *name; const char *lib; uintptr_t off; unsigned cnt; } Gb32Sym;
+
+          static void gb32_prof_handler(int sig, siginfo_t *si, void *ctx) {
+              (void)sig; (void)si;
+          #ifdef __arm__
+              {
+                  ucontext_t *uc = (ucontext_t *)ctx;
+                  int i = gb32_prof_n;
+                  if (i < GB32_PROF_MAX) {
+                      gb32_prof_pc[i] = (uintptr_t)uc->uc_mcontext.arm_pc;
+                      gb32_prof_lr[i] = (uintptr_t)uc->uc_mcontext.arm_lr;
+                      gb32_prof_n = i + 1;
+                  }
+              }
+          #else
+              (void)ctx;
+          #endif
+          }
+
+          static void gb32_prof_add(Gb32Sym *t, int *nt, uintptr_t addr) {
+              Dl_info di;
+              const char *name = NULL;
+              const char *lib = "?";
+              uintptr_t off = addr;
+              addr &= ~(uintptr_t)1u;
+              if (dladdr((void *)addr, &di)) {
+                  name = di.dli_sname;
+                  if (di.dli_fname) {
+                      const char *s = strrchr(di.dli_fname, '/');
+                      lib = s ? s + 1 : di.dli_fname;
+                  }
+                  off = addr - (uintptr_t)di.dli_fbase;
+              }
+              if (!name) off &= ~(uintptr_t)63u;
+              for (int i = 0; i < *nt; i++) {
+                  if (strcmp(t[i].lib, lib) != 0) continue;
+                  if ((name && t[i].name && strcmp(name, t[i].name) == 0) ||
+                      (!name && !t[i].name && t[i].off == off)) {
+                      t[i].cnt++;
+                      return;
+                  }
+              }
+              if (*nt < 96) {
+                  t[*nt].name = name;
+                  t[*nt].lib = lib;
+                  t[*nt].off = off;
+                  t[*nt].cnt = 1;
+                  (*nt)++;
+              }
+          }
+
+          static void gb32_prof_print(const char *title, Gb32Sym *t, int nt, int total) {
+              for (int pass = 0; pass < 8 && pass < nt; pass++) {
+                  int best = pass;
+                  for (int j = pass + 1; j < nt; j++) {
+                      if (t[j].cnt > t[best].cnt) best = j;
+                  }
+                  Gb32Sym tmp = t[pass];
+                  t[pass] = t[best];
+                  t[best] = tmp;
+                  if (t[pass].name) {
+                      fprintf(stderr, "[PROF32] %s %5.1f%% %s!%s\n", title,
+                              100.0 * t[pass].cnt / total, t[pass].lib, t[pass].name);
+                  } else {
+                      fprintf(stderr, "[PROF32] %s %5.1f%% %s+0x%lx (sin simbolo exportado)\n", title,
+                              100.0 * t[pass].cnt / total, t[pass].lib, (unsigned long)t[pass].off);
+                  }
+              }
+          }
+
+          static void gb32_prof_report(int n) {
+              static Gb32Sym tp[96], tl[96];
+              int np = 0, nl = 0;
+              if (n < 20) return;
+              memset(tp, 0, sizeof(tp));
+              memset(tl, 0, sizeof(tl));
+              for (int i = 0; i < n; i++) {
+                  gb32_prof_add(tp, &np, gb32_prof_pc[i]);
+                  gb32_prof_add(tl, &nl, gb32_prof_lr[i]);
+              }
+              fprintf(stderr, "[PROF32] --- %d muestras del hilo principal ---\n", n);
+              gb32_prof_print("PC      ", tp, np, n);
+              gb32_prof_print("LLAMADOR", tl, nl, n);
+              fflush(stderr);
+          }
+
+          static void *gb32_prof_thread(void *arg) {
+              (void)arg;
+              for (;;) {
+                  struct timespec ts;
+                  ts.tv_sec = 0;
+                  ts.tv_nsec = 4 * 1000 * 1000;
+                  for (int k = 0; k < 500; k++) {
+                      pthread_kill(gb32_prof_target, SIGRTMIN + 3);
+                      nanosleep(&ts, NULL);
+                  }
+                  {
+                      int n = gb32_prof_n;
+                      if (n > GB32_PROF_MAX) n = GB32_PROF_MAX;
+                      gb32_prof_report(n);
+                      gb32_prof_n = 0;
+                  }
+              }
+              return NULL;
+          }
+
+          static void gb32_prof_start(void) {
+              struct sigaction sa;
+              pthread_t th;
+              memset(&sa, 0, sizeof(sa));
+              sa.sa_sigaction = gb32_prof_handler;
+              sa.sa_flags = SA_SIGINFO | SA_RESTART;
+              sigemptyset(&sa.sa_mask);
+              if (sigaction(SIGRTMIN + 3, &sa, NULL) != 0) return;
+              gb32_prof_target = pthread_self();
+              if (pthread_create(&th, NULL, gb32_prof_thread, NULL) == 0) pthread_detach(th);
+          }
+
+          '''
+
+          if __name__ == '__main__':
+              path = 'game/src/thread3_main.c'
+              s = open(path, encoding='utf-8').read()
+              for old, new in [
+                  ('void thread3_main(UNUSED void *unused) {\n',
+                   CODE + 'void thread3_main(UNUSED void *unused) {\n'),
+                  ('    gb_android_log("Starting game loop");\n',
+                   '    gb_android_log("Starting game loop");\n    gb32_prof_start();\n'),
+              ]:
+                  n = s.count(old)
+                  if n != 1:
+                      sys.exit('PERFILADOR FALLO: %d coincidencias: %r' % (n, old[:60]))
+                  s = s.replace(old, new)
+              open(path, 'w', encoding='utf-8').write(s)
+              print('perfilador aplicado a', path)
+          PYPROF
+          git diff --stat
+
       - name: Aplicar parche de rendimiento ARMv7
         if: ${{ inputs.optimizar }}
         run: |
@@ -293,6 +452,21 @@ jobs:
           echo "Comandos que aún usan vfpv3-d16 (debería ser 0):"
           grep -c -- 'vfpv3-d16' out/native-armeabi-v7a/compile_commands.json || true
 
+      - name: Extraer tabla de símbolos (para interpretar el perfil)
+        if: always()
+        run: |
+          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | head -1)
+          NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for so in $(find out -name 'libmdkr64*.so' -size +500k 2>/dev/null); do
+            b=$(basename "$so" .so)
+            "$NM" -n -C --defined-only "$so" 2>/dev/null | grep -E ' [Tt] ' > "/tmp/sym-$b.txt" || true
+            n=$(wc -l < "/tmp/sym-$b.txt")
+            old=0
+            [ -f "simbolos-$b.txt" ] && old=$(wc -l < "simbolos-$b.txt")
+            if [ "$n" -gt "$old" ]; then cp "/tmp/sym-$b.txt" "simbolos-$b.txt"; fi
+          done
+          ls -la simbolos-*.txt || echo "sin tabla de símbolos"
+
       - name: Guardar APK y registro
         if: always()
         uses: actions/upload-artifact@v4
@@ -301,4 +475,5 @@ jobs:
           path: |
             out/*.apk
             build.log
+            simbolos-*.txt
           if-no-files-found: warn
