@@ -367,6 +367,89 @@ jobs:
           PYDIAG
           git diff --stat
 
+      - name: Añadir diagnóstico de ruta de punteros (temporal)
+        if: ${{ inputs.arreglar_punteros && inputs.diagnostico }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYROUTE'
+          import sys
+          p = 'platform/fast3d/gfx_pc_dkr.c'
+          s = open(p, encoding='utf-8').read()
+
+          def sub(old, new):
+              global s
+              n = s.count(old)
+              if n != 1:
+                  sys.exit('RUTA32 FALLO: %d coincidencias: %r' % (n, old[:90]))
+              s = s.replace(old, new)
+
+          # variables de diagnostico, antes de dkr_resolve
+          sub('static inline void *dkr_resolve(uint32_t addr) {\n',
+              'static int dkr_resolve_path;\nstatic int dkr_dl_last_path;\nstatic uint32_t dkr_dl_last_token;\nstatic const void *dkr_dl_last_parent;\n'
+              'static inline void *dkr_resolve(uint32_t addr) {\n')
+
+          # etiquetas por ruta de resolucion
+          sub('''    void *r = gfx_ptr_resolve(flip);          /* OS_K0_TO_PHYSICAL globals */
+              if (dkr_ptr_plausible(r)) {
+                  return''', '''    void *r = gfx_ptr_resolve(flip);          /* OS_K0_TO_PHYSICAL globals */
+              if (dkr_ptr_plausible(r)) {
+                  dkr_resolve_path = 1;
+                  return''')
+          sub('''    r = gfx_ptr_resolve(addr);                /* raw gDma1p-registered globals */
+              if (dkr_ptr_plausible(r)) {
+                  return''', '''    r = gfx_ptr_resolve(addr);                /* raw gDma1p-registered globals */
+              if (dkr_ptr_plausible(r)) {
+                  dkr_resolve_path = 2;
+                  return''')
+          sub('''        if (up >= base && up < end) {
+                      return p;
+                  }
+              }
+          #if UINTPTR_MAX == UINT32_MAX
+          ''', '''        if (up >= base && up < end) {
+                      dkr_resolve_path = 3;
+                      return p;
+                  }
+              }
+          #if UINTPTR_MAX == UINT32_MAX
+          ''')
+          sub('''            dkr_host_addr_mapped((uintptr_t)addr)) {
+                      return dkr_retain_resolved_pointer((void *)(uintptr_t)addr);
+                  }
+                  return flip
+          ''', '''            dkr_host_addr_mapped((uintptr_t)addr)) {
+                      dkr_resolve_path = 4;
+                      return dkr_retain_resolved_pointer((void *)(uintptr_t)addr);
+                  }
+                  dkr_resolve_path = 5;
+                  return flip
+          ''')
+          sub('''    if (addr >= 0x10000000u && dkr_host_addr_mapped((uintptr_t)addr)) {
+                  return''', '''    if (addr >= 0x10000000u && dkr_host_addr_mapped((uintptr_t)addr)) {
+                  dkr_resolve_path = 6;
+                  return''')
+
+          # recordar el ultimo G_DL resuelto en dkr_run_dl
+          sub('''            Gfx *sub = (Gfx *)dkr_resolve(cmd->words.w1);
+                      dkr_capture_nonarena_list(sub, 0);
+          ''', '''            Gfx *sub = (Gfx *)dkr_resolve(cmd->words.w1);
+                      dkr_dl_last_path = dkr_resolve_path;
+                      dkr_dl_last_token = cmd->words.w1;
+                      dkr_dl_last_parent = (const void *)cmd;
+                      dkr_capture_nonarena_list(sub, 0);
+          ''')
+
+          # imprimir en el diagnostico de listas vacias
+          sub('''                    for (long k = 0; k < 4 && k < off; k++) {''',
+              r'''                    fprintf(stderr, "[DL-DIAG]   padre=%p token=%08x ruta=%d (1 reg-volteado 2 reg-crudo 3 arena 4 crudo-por-mapeo 5 volteado 6 crudo-alto)\n",
+                                      dkr_dl_last_parent, (unsigned)dkr_dl_last_token, dkr_dl_last_path);
+                              for (long k = 0; k < 4 && k < off; k++) {''')
+
+          open(p, 'w', encoding='utf-8').write(s)
+          print('ruta32 aplicado a', p)
+          PYROUTE
+          git diff --stat
+
       - name: Añadir perfilador de CPU (temporal)
         if: ${{ inputs.arreglar_punteros && inputs.diagnostico }}
         run: |
