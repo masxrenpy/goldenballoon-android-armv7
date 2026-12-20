@@ -225,6 +225,19 @@ jobs:
                   }
           ''' + GUARD % ' false')
 
+          # 3) limitar el volumen de mensajes [DL] (decenas de miles por sesion)
+          sub('    const bool readable = dkr_dl_command_aligned(cmd) &&\n                          dkr_room_for(cmd, sizeof(Gfx));\n',
+              '''    {
+                  static unsigned long fault_total;
+                  fault_total++;
+                  if (!strict && fault_total > 60 && (fault_total % 600) != 0) {
+                      return;
+                  }
+              }
+              const bool readable = dkr_dl_command_aligned(cmd) &&
+                                    dkr_room_for(cmd, sizeof(Gfx));
+          ''')
+
           open(p, 'w', encoding='utf-8').write(s)
           print('scan32 aplicado a', p)
           PYSCAN
@@ -248,6 +261,7 @@ jobs:
               print('diagnostico aplicado a', path)
 
           CLK = r'''#include <time.h>
+          #include <dlfcn.h>
           static double gb32_clk_ms(clockid_t id) {
               struct timespec t;
               clock_gettime(id, &t);
@@ -289,13 +303,30 @@ jobs:
                CLK + 'static void dkr_run_dl(Gfx *cmd, int depth, int limit) {\n'),
               ('            if (++zero_run > 4096) {\n                dkr_dl_fault("unterminated display list", cmd, depth);\n',
                '''            if (++zero_run > 4096) {
+                          static const void *diag_seen[24];
                           static int diag_n;
-                          if (diag_n < 24) {
-                              diag_n++;
+                          int diag_dup = 0;
+                          for (int q = 0; q < diag_n; q++) {
+                              if (diag_seen[q] == (const void *)start) diag_dup = 1;
+                          }
+                          if (!diag_dup && diag_n < 24) {
+                              diag_seen[diag_n++] = (const void *)start;
                               const Gfx *rs = cmd - 4096;
                               long off = (long)(rs - start);
                               fprintf(stderr, "[DL-DIAG] inicio=%p ceros_desde=+%ld comandos depth=%d\\n",
                                       (const void *)start, off, depth);
+                              {
+                                  Dl_info di;
+                                  if (dladdr((void *)start, &di) && di.dli_fname) {
+                                      const char *sl = strrchr(di.dli_fname, '/');
+                                      fprintf(stderr, "[DL-DIAG]   direccion en %s+0x%lx simbolo=%s\\n",
+                                              sl ? sl + 1 : di.dli_fname,
+                                              (unsigned long)((uintptr_t)start - (uintptr_t)di.dli_fbase),
+                                              di.dli_sname ? di.dli_sname : "(sin_nombre)");
+                                  } else {
+                                      fprintf(stderr, "[DL-DIAG]   direccion fuera de las bibliotecas (heap)\\n");
+                                  }
+                              }
                               for (long k = 0; k < 4 && k < off; k++) {
                                   fprintf(stderr, "[DL-DIAG]   inicio[%ld]=%08x/%08x\\n", k,
                                           start[k].words.w0, start[k].words.w1);
@@ -672,7 +703,7 @@ jobs:
           NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
           for so in $(find out \( -name 'libmain*.so' -o -name 'libmdkr64*.so' \) -size +500k 2>/dev/null); do
             b=$(basename "$so" .so)
-            "$NM" -n -C --defined-only "$so" 2>/dev/null | grep -E ' [Tt] ' > "/tmp/sym-$b.txt" || true
+            "$NM" -n -S -C --defined-only "$so" 2>/dev/null | grep -E ' [TtBbDdRr] ' > "/tmp/sym-$b.txt" || true
             n=$(wc -l < "/tmp/sym-$b.txt")
             old=0
             [ -f "simbolos-$b.txt" ] && old=$(wc -l < "simbolos-$b.txt")
