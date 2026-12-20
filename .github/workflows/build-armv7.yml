@@ -16,6 +16,10 @@ on:
         description: "Añadir mediciones de tiempo y volcado de listas vacías al registro (temporal; requiere el arreglo de punteros)."
         type: boolean
         default: true
+      zlib_rapido:
+        description: "Descomprimir con la zlib del sistema (el descompresor en C es muy lento: ~90% de la CPU según el perfil)."
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -421,6 +425,145 @@ jobs:
           PYPROF
           git diff --stat
 
+      - name: Descompresión rápida con zlib del sistema
+        if: ${{ inputs.zlib_rapido }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYZLIB'
+          import sys
+
+          HELPER = r'''#ifdef NATIVE_PORT
+          #include <dlfcn.h>
+          #include <string.h>
+          #include <time.h>
+          #include <zlib.h>
+
+          /* ARMv7: el descompresor en C (estilo "puff", bit a bit con estado global) es
+           * ~10-20x mas lento que zlib en un Cortex-A53. Se usa libz.so del sistema,
+           * cargada en tiempo de ejecucion; ante cualquier fallo se vuelve al decodificador
+           * original sin haber tocado el estado compartido. */
+          typedef int (*gb32_zinit_fn)(z_streamp, int, const char *, int);
+          typedef int (*gb32_zrun_fn)(z_streamp, int);
+          typedef int (*gb32_zend_fn)(z_streamp);
+          static gb32_zinit_fn gb32_zInit;
+          static gb32_zrun_fn gb32_zRun;
+          static gb32_zend_fn gb32_zEnd;
+          static int gb32_zlib_state; /* 0 sin probar, 1 listo, -1 no disponible */
+          static void *gb32_gzip_caller;
+
+          static double gb32_gzip_ms(void) {
+              struct timespec t;
+              clock_gettime(CLOCK_MONOTONIC, &t);
+              return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1.0e6;
+          }
+
+          static int gb32_zlib_load(void) {
+              if (gb32_zlib_state == 0) {
+                  void *h = dlopen("libz.so", RTLD_NOW);
+                  if (h != NULL) {
+                      gb32_zInit = (gb32_zinit_fn)dlsym(h, "inflateInit2_");
+                      gb32_zRun = (gb32_zrun_fn)dlsym(h, "inflate");
+                      gb32_zEnd = (gb32_zend_fn)dlsym(h, "inflateEnd");
+                  }
+                  gb32_zlib_state = (gb32_zInit && gb32_zRun && gb32_zEnd) ? 1 : -1;
+                  fprintf(stderr, "[GZIP32] zlib del sistema: %s\n",
+                          gb32_zlib_state > 0 ? "disponible" : "NO disponible (se usa el decodificador lento)");
+              }
+              return gb32_zlib_state > 0;
+          }
+
+          /* Decodifica TODO el flujo DEFLATE crudo de una vez. Devuelve 1 solo si termino
+           * bien (Z_STREAM_END); entonces avanza el estado compartido. Si no, devuelve 0
+           * sin modificar ningun puntero ni bufer de bits. */
+          static int gb32_zlib_inflate_all(void) {
+              z_stream zs;
+              int ret;
+              size_t in_used, out_used;
+              if (gzip_inflate_input_end == NULL || gzip_inflate_input_end <= gzip_inflate_input ||
+                  gzip_inflate_output_end <= gzip_inflate_output) {
+                  return 0;
+              }
+              memset(&zs, 0, sizeof(zs));
+              if (gb32_zInit(&zs, -15, ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) {
+                  return 0;
+              }
+              zs.next_in = (Bytef *)gzip_inflate_input;
+              zs.avail_in = (uInt)(gzip_inflate_input_end - gzip_inflate_input);
+              zs.next_out = (Bytef *)gzip_inflate_output;
+              zs.avail_out = (uInt)(gzip_inflate_output_end - gzip_inflate_output);
+              ret = gb32_zRun(&zs, Z_FINISH);
+              in_used = (size_t)(zs.next_in - (Bytef *)gzip_inflate_input);
+              out_used = (size_t)(zs.next_out - (Bytef *)gzip_inflate_output);
+              gb32_zEnd(&zs);
+              if (ret != Z_STREAM_END) {
+                  return 0;
+              }
+              gzip_inflate_input += in_used;
+              gzip_inflate_output += out_used;
+              gzip_num_bits = 0;
+              gzip_bit_buffer = 0;
+              return 1;
+          }
+
+          static void gb32_gzip_log(long out_bytes, long in_bytes, double ms, int z, void *caller) {
+              static int n, shown;
+              n++;
+              if (shown < 200 && (n <= 40 || ms >= 20.0)) {
+                  Dl_info di;
+                  const char *lib = "?";
+                  unsigned long off = (unsigned long)caller;
+                  if (dladdr(caller, &di) && di.dli_fname) {
+                      const char *s = strrchr(di.dli_fname, '/');
+                      lib = s ? s + 1 : di.dli_fname;
+                      off = (unsigned long)caller - (unsigned long)di.dli_fbase;
+                  }
+                  fprintf(stderr, "[GZIP32] #%d salida=%ldB entrada=%ldB %.1fms %s llamador=%s+0x%lx\n",
+                          n, out_bytes, in_bytes, ms, z ? "zlib" : "lento", lib, off);
+                  shown++;
+              }
+          }
+          #endif
+
+          '''
+
+          path = 'game/src/gzip.c'
+          s = open(path, encoding='utf-8').read()
+
+          def sub(old, new):
+              global s
+              n = s.count(old)
+              if n != 1:
+                  sys.exit('ZLIB32 FALLO: %d coincidencias: %r' % (n, old[:70]))
+              s = s.replace(old, new)
+
+          sub('/**\n * Allocate space for the decompression heap and file header.\n',
+              HELPER + '/**\n * Allocate space for the decompression heap and file header.\n')
+          sub('    return gzip_inflate_sized(compressedInput, decompressedOutput, 0);\n',
+              '    gb32_gzip_caller = __builtin_return_address(0);\n'
+              '    return gzip_inflate_sized(compressedInput, decompressedOutput, 0);\n')
+          sub('    while ((status = gzip_inflate_block()) > 0) {}\n    if (status < 0) {\n',
+              '''    {
+                  double t0 = gb32_gzip_ms();
+                  void *caller = gb32_gzip_caller ? gb32_gzip_caller : __builtin_return_address(0);
+                  int used_zlib = 0;
+                  gb32_gzip_caller = NULL;
+                  if (gb32_zlib_load() && gb32_zlib_inflate_all()) {
+                      status = 0;
+                      used_zlib = 1;
+                  } else {
+                      while ((status = gzip_inflate_block()) > 0) {}
+                  }
+                  gb32_gzip_log((long)(gzip_inflate_output_end - gzip_inflate_output_start),
+                                (long)(gzip_inflate_input_end ? gzip_inflate_input_end - (compressedInput + 5) : 0),
+                                gb32_gzip_ms() - t0, used_zlib, caller);
+              }
+              if (status < 0) {
+          ''')
+          open(path, 'w', encoding='utf-8').write(s)
+          print('zlib aplicado a', path)
+          PYZLIB
+          git diff --stat
+
       - name: Aplicar parche de rendimiento ARMv7
         if: ${{ inputs.optimizar }}
         run: |
@@ -457,7 +600,7 @@ jobs:
         run: |
           NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | head -1)
           NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
-          for so in $(find out -name 'libmdkr64*.so' -size +500k 2>/dev/null); do
+          for so in $(find out \( -name 'libmain*.so' -o -name 'libmdkr64*.so' \) -size +500k 2>/dev/null); do
             b=$(basename "$so" .so)
             "$NM" -n -C --defined-only "$so" 2>/dev/null | grep -E ' [Tt] ' > "/tmp/sym-$b.txt" || true
             n=$(wc -l < "/tmp/sym-$b.txt")
