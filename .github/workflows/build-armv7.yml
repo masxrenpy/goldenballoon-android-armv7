@@ -160,6 +160,76 @@ jobs:
           PYEOF
           git diff --stat
 
+      - name: Cortar el recorrido previo de listas vacías (causa principal del 1 FPS)
+        if: ${{ inputs.arreglar_punteros }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYSCAN'
+          import sys
+          p = 'platform/fast3d/gfx_pc_dkr.c'
+          s = open(p, encoding='utf-8').read()
+
+          def sub(old, new):
+              global s
+              n = s.count(old)
+              if n != 1:
+                  sys.exit('SCAN32 FALLO: %d coincidencias: %r' % (n, old[:80]))
+              s = s.replace(old, new)
+
+          GUARD = '''        /* Miles de comandos consecutivos a cero no son una display list: cortar
+                   * en vez de recorrer 4.000.000 (el perfil mostro casi toda la CPU aqui). */
+                  if (cmd->words.w0 == 0 && cmd->words.w1 == 0) {
+                      if (++zero_run > 4096) {
+                          return%s;
+                      }
+                  } else {
+                      zero_run = 0;
+                  }
+          '''
+
+          # 1) prepaso de orden de overlays (dkr_scan_overlay_order)
+          sub('''    Gfx *start;
+              long safety = 0;
+
+              if (cmd == NULL || scan == NULL || depth >= DKR_DL_MAX_DEPTH) {''',
+              '''    Gfx *start;
+              long safety = 0;
+              long zero_run = 0;
+
+              if (cmd == NULL || scan == NULL || depth >= DKR_DL_MAX_DEPTH) {''')
+          sub('''        uint8_t op = (uint8_t)C0(cmd, 24, 8);
+                  /* Stop where the interpreter stops.''',
+              GUARD % '' + '''        uint8_t op = (uint8_t)C0(cmd, 24, 8);
+                  /* Stop where the interpreter stops.''')
+
+          # 2) escaneo de deformaciones futuras (dkr_scan_future_deformations)
+          sub('''    Gfx *start;
+              long safety = 0;
+
+              if (cmd == NULL || depth >= DKR_DL_MAX_DEPTH) {
+                  return false;''',
+              '''    Gfx *start;
+              long safety = 0;
+              long zero_run = 0;
+
+              if (cmd == NULL || depth >= DKR_DL_MAX_DEPTH) {
+                  return false;''')
+          sub('''            dkr_dl_fault("future-deformation scan reached an unaligned display-list command",
+                                   cmd, depth);
+                      return false;
+                  }
+          ''',
+              '''            dkr_dl_fault("future-deformation scan reached an unaligned display-list command",
+                                   cmd, depth);
+                      return false;
+                  }
+          ''' + GUARD % ' false')
+
+          open(p, 'w', encoding='utf-8').write(s)
+          print('scan32 aplicado a', p)
+          PYSCAN
+          git diff --stat
+
       - name: Añadir mediciones de diagnóstico (temporal)
         if: ${{ inputs.arreglar_punteros && inputs.diagnostico }}
         run: |
