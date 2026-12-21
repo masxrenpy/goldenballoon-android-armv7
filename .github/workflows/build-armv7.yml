@@ -243,6 +243,55 @@ jobs:
           PYSCAN
           git diff --stat
 
+      - name: Probar puntero crudo cuando la lista volteada está vacía (experimento)
+        if: ${{ inputs.arreglar_punteros }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYALT'
+          import sys
+          p = 'platform/fast3d/gfx_pc_dkr.c'
+          s = open(p, encoding='utf-8').read()
+
+          old = '''            Gfx *sub = (Gfx *)dkr_resolve(cmd->words.w1);
+                      dkr_capture_nonarena_list(sub, 0);
+          '''
+          new = '''            Gfx *sub = (Gfx *)dkr_resolve(cmd->words.w1);
+                      dkr_capture_nonarena_list(sub, 0);
+          #if UINTPTR_MAX == UINT32_MAX && defined(__ANDROID__)
+                      /* Si la lista volteada esta vacia pero el valor CRUDO del token es un
+                       * puntero mapeado con contenido, el juego guardo el puntero sin voltear. */
+                      if (sub != NULL && sub->words.w0 == 0 && sub->words.w1 == 0 &&
+                          cmd->words.w1 >= 0x80000000u &&
+                          dkr_host_addr_mapped((uintptr_t)cmd->words.w1)) {
+                          static int alt_log;
+                          Gfx *alt = (Gfx *)(uintptr_t)cmd->words.w1;
+                          if (alt->words.w0 != 0 || alt->words.w1 != 0) {
+                              if (alt_log < 16) {
+                                  alt_log++;
+                                  fprintf(stderr, "[DL-ALT] token=%08x volteado=%p vacio; crudo=%p primer=%08x/%08x -> usando crudo\\n",
+                                          (unsigned)cmd->words.w1, (void *)sub, (void *)alt,
+                                          (unsigned)alt->words.w0, (unsigned)alt->words.w1);
+                                  fflush(stderr);
+                              }
+                              sub = alt;
+                          } else if (alt_log < 16) {
+                              alt_log++;
+                              fprintf(stderr, "[DL-ALT] token=%08x crudo=%p mapeado pero tambien vacio\\n",
+                                      (unsigned)cmd->words.w1, (void *)alt);
+                              fflush(stderr);
+                          }
+                      }
+          #endif
+          '''
+          n = s.count(old)
+          if n != 1:
+              sys.exit('ALT32 FALLO: %d coincidencias' % n)
+          s = s.replace(old, new)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('alt32 aplicado a', p)
+          PYALT
+          git diff --stat
+
       - name: Añadir mediciones de diagnóstico (temporal)
         if: ${{ inputs.arreglar_punteros && inputs.diagnostico }}
         run: |
