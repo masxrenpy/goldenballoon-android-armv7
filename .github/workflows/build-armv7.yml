@@ -20,6 +20,10 @@ on:
         description: "Descomprimir con la zlib del sistema (el descompresor en C es muy lento: ~90% de la CPU según el perfil)."
         type: boolean
         default: true
+      anillo_vbo:
+        description: "Búfer circular de vértices: evita reservar memoria de GPU en cada lote de triángulos (reduce el lag en escenas pesadas)."
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -96,13 +100,15 @@ jobs:
           #include <sys/mman.h>
           #include <stdio.h>
           #include <string.h>
+          #include <time.h>
           /* ARMv7 Android: los punteros de las display lists pueden venir sin voltear o
            * volteados (ptr ^ 0x80000000), y ambos alias pueden existir en memoria. Se
            * clasifica cada alias por el tipo de region (/proc/self/maps): la memoria nativa
            * del juego gana a la de Java/ART. -1 sin mapa, 0 Java/ART, 1 nativa. */
           typedef struct { uintptr_t lo, hi; unsigned char java; char name[40]; } Gb32Region;
-          static Gb32Region gb32_reg[1024];
+          static Gb32Region gb32_reg[4096];
           static int gb32_nreg;
+          static double gb32_regions_ms;
           static int dkr_resolve_path;
 
           static void gb32_regions_load(void) {
@@ -110,7 +116,7 @@ jobs:
               char line[600];
               int n = 0;
               if (f == NULL) return;
-              while (n < 1024 && fgets(line, sizeof(line), f) != NULL) {
+              while (n < 4096 && fgets(line, sizeof(line), f) != NULL) {
                   unsigned long lo, hi;
                   int off = 0;
                   const char *name;
@@ -149,24 +155,43 @@ jobs:
               return -1;
           }
 
-          static int dkr_region_rank(uintptr_t p) {
-              static uintptr_t cache_page[32];
-              static signed char cache_rank[32];
+          /* mincore solo la primera vez que se toca cada pagina (cache de 4096 paginas). */
+          static uintptr_t gb32_page_ok_cache[4096];
+          static int gb32_page_ok(uintptr_t p) {
               const uintptr_t page = p & ~(uintptr_t)4095u;
-              const unsigned slot = (unsigned)(page >> 12) & 31u;
+              const unsigned slot = (unsigned)(page >> 12) & 4095u;
               unsigned char vec;
+              if (gb32_page_ok_cache[slot] == page) return 1;
+              if (mincore((void *)page, 4096, &vec) != 0) return 0;
+              gb32_page_ok_cache[slot] = page;
+              return 1;
+          }
+
+          static int dkr_region_rank(uintptr_t p) {
               int idx;
-              if (page == 0) return -1;
-              if (cache_page[slot] == page) return cache_rank[slot];
-              if (mincore((void *)page, 4096, &vec) != 0) return -1;
+              if (p < 4096u) return -1;
               idx = gb32_region_find(p);
-              if (idx < 0) {
-                  gb32_regions_load();
-                  idx = gb32_region_find(p);
+              if (idx < 0 || !gb32_page_ok(p)) return -1;
+              return gb32_reg[idx].java ? 0 : 1;
+          }
+
+          /* Clasifica los dos alias de un token. La tabla de regiones se relee (como mucho
+           * cada 50 ms) solo cuando la decision podria depender de una region nueva. */
+          static void gb32_ranks(uintptr_t a, uintptr_t b, int *ra, int *rb) {
+              *ra = dkr_region_rank(a);
+              *rb = dkr_region_rank(b);
+              if (gb32_nreg == 0 || (*ra < 0 && *rb < 0) || (*ra == 0 && *rb < 0) || (*rb == 0 && *ra < 0)) {
+                  struct timespec t;
+                  double now;
+                  clock_gettime(CLOCK_MONOTONIC, &t);
+                  now = (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1.0e6;
+                  if (gb32_nreg == 0 || now - gb32_regions_ms >= 50.0) {
+                      gb32_regions_load();
+                      gb32_regions_ms = now;
+                      *ra = dkr_region_rank(a);
+                      *rb = dkr_region_rank(b);
+                  }
               }
-              cache_page[slot] = page;
-              cache_rank[slot] = (idx >= 0 && gb32_reg[idx].java) ? 0 : 1;
-              return cache_rank[slot];
           }
 
           static inline bool dkr_host_addr_mapped(uintptr_t p) { return dkr_region_rank(p) >= 0; }
@@ -202,8 +227,8 @@ jobs:
                   /* Android: el valor crudo puede ser el puntero real (guardado sin voltear).
                    * Si ambos alias existen, gana el que esta en memoria nativa (no Java/ART). */
                   if (flip) {
-                      const int rf = dkr_region_rank((uintptr_t)flip);
-                      const int rr = dkr_region_rank((uintptr_t)addr);
+                      int rf, rr;
+                      gb32_ranks((uintptr_t)flip, (uintptr_t)addr, &rf, &rr);
                       if (rf >= 0 && rr >= 0) {
                           dkr_resolve_note(addr, (uintptr_t)addr, rr, (uintptr_t)flip, rf,
                                            rr > rf ? "crudo" : "volteado");
@@ -221,8 +246,8 @@ jobs:
                * Puede ser un puntero alto volteado (K0_TO_PHYSICAL) o uno bajo crudo. */
               if (addr >= 0x10000000u) {
                   const uintptr_t alt = (uintptr_t)addr | 0x80000000u;
-                  const int ra = dkr_region_rank(alt);
-                  const int rr = dkr_region_rank((uintptr_t)addr);
+                  int ra, rr;
+                  gb32_ranks(alt, (uintptr_t)addr, &ra, &rr);
                   if (ra >= 0 && rr >= 0) {
                       dkr_resolve_note(addr, alt, ra, (uintptr_t)addr, rr, ra >= rr ? "volteado-alto" : "crudo-bajo");
                   }
@@ -884,6 +909,87 @@ jobs:
           open(path, 'w', encoding='utf-8').write(s)
           print('zlib aplicado a', path)
           PYZLIB
+          git diff --stat
+
+      - name: Búfer circular de vértices (menos llamadas al driver de la GPU)
+        if: ${{ inputs.anillo_vbo }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYVBO'
+          import sys
+          p = 'platform/fast3d/gfx_opengl.c'
+          s = open(p, encoding='utf-8').read()
+
+          def sub(old, new):
+              global s
+              n = s.count(old)
+              if n != 1:
+                  sys.exit('VBO32 FALLO: %d coincidencias: %r' % (n, old[:80]))
+              s = s.replace(old, new)
+
+          RING = r'''/* Android (PowerVR/Mali): glBufferData en cada lote reasigna memoria de GPU
+           * (ioctl + munmap en el driver). Se reserva un anillo una vez y cada lote se
+           * escribe con glBufferSubData en posiciones sucesivas; al agotarse se "orfana". */
+          #define GB32_VBO_RING_BYTES (4u * 1024u * 1024u)
+          static GLuint gb32_ring_vbo;
+          static size_t gb32_ring_pos;
+
+          /* Devuelve el indice del primer vertice, o -1 si hay que usar la ruta clasica. */
+          static GLint gb32_vbo_ring_upload(const float *buf, size_t len_floats, size_t num_tris) {
+              const size_t verts = 3 * num_tris;
+              size_t stride, bytes, pos;
+              if (opengl_vbo == 0 || verts == 0 || len_floats % verts != 0) return -1;
+              stride = (len_floats / verts) * sizeof(float);
+              bytes = len_floats * sizeof(float);
+              if (stride == 0 || bytes > GB32_VBO_RING_BYTES) return -1;
+              if (gb32_ring_vbo != opengl_vbo) {
+                  glBufferData(GL_ARRAY_BUFFER, GB32_VBO_RING_BYTES, NULL, GL_STREAM_DRAW);
+                  gb32_ring_vbo = opengl_vbo;
+                  gb32_ring_pos = 0;
+              }
+              pos = ((gb32_ring_pos + stride - 1) / stride) * stride;
+              if (pos + bytes > GB32_VBO_RING_BYTES) {
+                  glBufferData(GL_ARRAY_BUFFER, GB32_VBO_RING_BYTES, NULL, GL_STREAM_DRAW);
+                  pos = 0;
+              }
+              glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)pos, (GLsizeiptr)bytes, buf);
+              gb32_ring_pos = pos + bytes;
+              return (GLint)(pos / stride);
+          }
+
+          '''
+          sub('static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {\n',
+              RING + 'static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {\n')
+
+          sub('''    if (current_shader_program != NULL) {
+                  gfx_opengl_set_uniforms(current_shader_program);
+              }
+              glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
+          ''', '''    if (current_shader_program != NULL) {
+                  gfx_opengl_set_uniforms(current_shader_program);
+              }
+              {
+                  const bool special = g_blend_alpha_rdp_memory || g_blend_alpha_rdp_cvg_memory ||
+                                       (g_blend_alpha_cvg_wrap_stencil && gfx_diag_xlu_coverage_stencil_enabled());
+                  if (!special) {
+                      const GLint first = gb32_vbo_ring_upload(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
+                      if (first >= 0) {
+                          glDrawArrays(GL_TRIANGLES, first, (GLsizei)(3 * buf_vbo_num_tris));
+                          return;
+                      }
+                  }
+              }
+              gb32_ring_vbo = 0; /* la ruta clasica redimensiona el buffer */
+              glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
+          ''')
+
+          # un VBO nuevo puede reutilizar el mismo id: forzar la reasignacion del anillo
+          sub('    glGenBuffers(1, &opengl_vbo);\n    glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);\n',
+              '    glGenBuffers(1, &opengl_vbo);\n    gb32_ring_vbo = 0;\n    glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);\n')
+
+          open(p, 'w', encoding='utf-8').write(s)
+          print('vbo32 aplicado a', p)
+          PYVBO
           git diff --stat
 
       - name: Aplicar parche de rendimiento ARMv7
