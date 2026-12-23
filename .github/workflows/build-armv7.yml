@@ -13,7 +13,11 @@ on:
         type: boolean
         default: true
       diagnostico:
-        description: "Añadir mediciones de tiempo y volcado de listas vacías al registro (temporal; requiere el arreglo de punteros)."
+        description: "Añadir mediciones y perfilador al registro (solo para investigar; ralentiza un poco). Apagado en la versión final."
+        type: boolean
+        default: false
+      modo_release:
+        description: "APK de producción SIN firmar y no depurable, para firmarlo en Termux. Desmarca para un APK de depuración ya instalable."
         type: boolean
         default: true
       zlib_rapido:
@@ -1022,7 +1026,7 @@ jobs:
         run: |
           set -o pipefail
           python3 tools/android/build.py --sdk-only --install-sdk \
-            --abis armeabi-v7a --jobs 4 2>&1 | tee build.log
+            --abis armeabi-v7a --jobs 4 ${{ inputs.modo_release && '--release' || '' }} 2>&1 | tee build.log
 
       - name: Comprobar que se usó NEON
         if: ${{ inputs.optimizar }}
@@ -1047,6 +1051,34 @@ jobs:
           done
           ls -la simbolos-*.txt || echo "sin tabla de símbolos"
 
+      - name: Guardar apksigner oficial para firmar en Termux
+        if: ${{ inputs.modo_release }}
+        run: |
+          set -euo pipefail
+          mkdir -p herramientas
+          JAR=$(ls /usr/local/lib/android/sdk/build-tools/*/lib/apksigner.jar | tail -1)
+          cp "$JAR" herramientas/apksigner.jar
+          cat > herramientas/FIRMAR.txt <<'TXT'
+          Firmar el APK en Termux (firma v1+v2+v3, necesaria para Android 11 o superior)
+
+          1) Una sola vez:
+               pkg update
+               pkg install openjdk-17
+               termux-setup-storage
+          2) Crear tu clave (una sola vez; GUARDA el archivo y las contrasenas):
+               keytool -genkeypair -v -keystore ~/goldenballoon.jks -alias goldenballoon -keyalg RSA -keysize 2048 -validity 10000
+          3) Copiar los archivos a Termux (ajusta la carpeta si no estan en Download):
+               cp ~/storage/downloads/apksigner.jar ~/
+               cp ~/storage/downloads/GoldenBalloon-Android-armeabi-v7a-release-unsigned.apk ~/entrada.apk
+          4) Firmar:
+               java -jar ~/apksigner.jar sign --ks ~/goldenballoon.jks --ks-key-alias goldenballoon --out ~/GoldenBalloon-firmado.apk ~/entrada.apk
+          5) Comprobar (debe decir Verified using v2 scheme: true):
+               java -jar ~/apksigner.jar verify --verbose ~/GoldenBalloon-firmado.apk
+          6) Llevarlo a la carpeta de descargas e instalarlo:
+               cp ~/GoldenBalloon-firmado.apk ~/storage/downloads/
+          TXT
+          ls -la herramientas
+
       - name: Guardar APK y registro
         if: always()
         uses: actions/upload-artifact@v4
@@ -1056,4 +1088,5 @@ jobs:
             out/*.apk
             build.log
             simbolos-*.txt
+            herramientas/*
           if-no-files-found: warn
